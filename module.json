@@ -2,7 +2,7 @@
   "id": "caterpillar",
   "title": "Caterpillar, and other looong mobs",
   "description": "Adds a token config to create long and connected monsters, as a series of tokens that follow each other.",
-  "version": "14.0.1",
+  "version": "14.0.2",
   "compatibility": {
     "minimum": "14",
     "verified": "14"
@@ -20,7 +20,7 @@
     "./scripts/caterpillar.mjs"
   ],
   "url": "https://github.com/xherbert02-commits/caterpillar",
-  "download": "https://github.com/xherbert02-commits/caterpillar/archive/refs/tags/14.0.1.zip",
+  "download": "https://github.com/xherbert02-commits/caterpillar/archive/refs/tags/14.0.2.zip",
   "manifest": "https://github.com/xherbert02-commits/caterpillar/releases/latest/download/module.json",
   "license": "LICENSE",
   "readme": "README.md",

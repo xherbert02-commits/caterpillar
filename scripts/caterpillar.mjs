@@ -216,6 +216,9 @@ async function restore(leader, movement){
 
 Hooks.on('preMoveToken', (token, movement)=>{
   priorRotations.set(movement.id, token._source.rotation);
+  // The module turns the head and rear itself. Foundry's auto-rotation assumes art that
+  // faces down and would compete with it.
+  if (getCaterpillar(token)) movement.autoRotate = false;
 });
 
 
