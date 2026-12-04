@@ -25,6 +25,8 @@ const FLAG_HEAD_ID    = 'head_id';
 
 const FLAG_BODY_TOKEN = 'body_token';
 const FLAG_REAR_TOKEN = 'rear_token';
+// Token art is expected to face down, as is usual in Foundry. Set for art that faces up.
+const FLAG_FACES_UP   = 'faces_up';
 
 // Operation option marking updates made by this module, so they are not followed again
 const FOLLOW_OPTION = 'caterpillarFollow';
@@ -47,6 +49,61 @@ function enqueue(key, task){
     .catch(err => console.error(`${MOD_NAME} |`, err));
   queues.set(key, next);
   next.then(()=>{ if (queues.get(key) === next) queues.delete(key); });
+}
+
+/** Per caterpillar, the state before each movement, so that Ctrl+Z can restore it */
+const undoStacks = new Map();
+const UNDO_LIMIT = 50;
+
+/** Rotation of a leading token before its movement, keyed by movement ID */
+const priorRotations = new Map();
+
+/**
+ * Run a task and drop the Ctrl+Z history entries it caused, so that one Ctrl+Z
+ * undoes what the user did rather than what this module did in response.
+ * @param {Scene} scene
+ * @param {Function} isOwn Whether a new history entry was caused by the task
+ * @param {Function} task async function
+ */
+async function withoutHistory(scene, isOwn, task){
+  const history = scene.isView ? canvas.tokens.history : [];
+  const before = new Set(history);
+  try {
+    return await task();
+  } finally {
+    for (let i = history.length-1; i >= 0; --i){
+      if (!before.has(history[i]) && isOwn(history[i])) history.splice(i, 1);
+    }
+  }
+}
+
+/**
+ * Update the followers and the leader's rotation without adding to the Ctrl+Z history
+ * @param {TokenDocument} leader
+ * @param {Number} rotation New rotation of the leader
+ * @param {Object} destinations Follower destinations keyed by token ID
+ */
+async function applyToCaterpillar(leader, rotation, destinations){
+  const instructions = {};
+  for (const [id, destination] of Object.entries(destinations)){
+    const movementId = foundry.utils.randomID();
+    ownMovements.add(movementId);
+    instructions[id] = {
+      id: movementId,
+      destination,
+      constrainOptions: { ignoreWalls: true, ignoreCost: true }
+    };
+  }
+
+  // Our entries: follower updates, and changes to the leader that don't move it
+  const isOwn = entry => entry.type === 'update' && entry.data.every(d =>
+    (d._id in destinations) || (d._id === leader.id && d.x === undefined && d.y === undefined));
+
+  const options = { [FOLLOW_OPTION]: true };
+  await withoutHistory(leader.parent, isOwn, ()=>Promise.all([
+    leader.update({ rotation }, options),
+    leader.parent.moveTokens(instructions, { ...options, autoRotate: false, showRuler: false, pan: false })
+  ]));
 }
 
 /** Segment spacing in pixels */
@@ -79,11 +136,12 @@ function getCaterpillar(token){
  * Move all other segments along the path that the leading token has just travelled.
  * @param {TokenDocument} leader The head or rear token that was moved
  * @param {Object} movement The movement operation passed to the moveToken hook
+ * @param {Number} priorRotation Rotation of the leader before it moved
  */
-async function follow(leader, movement){
+async function follow(leader, movement, priorRotation){
   const caterpillar = getCaterpillar(leader);
   if (!caterpillar) return;
-  const { parts, isRear } = caterpillar;
+  const { head, parts, isRear } = caterpillar;
 
   // Order the segments starting at the leading end
   const chain = isRear ? parts.toReversed() : parts;
@@ -95,42 +153,76 @@ async function follow(leader, movement){
     ...path.reverse(),
     ...followers.map(t => ({x:t._source.x, y:t._source.y}))
   ];
-  const places = utils.followTrail(trail, chain.length, getSpacing(caterpillar.head));
+  const places = utils.followTrail(trail, chain.length, getSpacing(head));
   if (!places) return;
 
+  // Remember where everything was
+  const stack = undoStacks.get(head.uuid) ?? [];
+  stack.push({
+    leaderId: leader.id,
+    start: { x: movement.origin.x, y: movement.origin.y },
+    rotation: priorRotation,
+    followers: Object.fromEntries(followers.map(t => {
+      const {x, y, rotation, elevation, level} = t._source;
+      return [t.id, {x, y, rotation, elevation, level}];
+    }))
+  });
+  if (stack.length > UNDO_LIMIT) stack.shift();
+  undoStacks.set(head.uuid, stack);
+
   // The path tangent points towards the leading end. When the rear leads, face the other way.
-  const turn = isRear ? 180 : 0;
+  // A rotation of zero means facing down, which is half a turn from the 'up' of vAngle.
+  const turn = (isRear ? 180 : 0) + (head.getFlag(MOD_NAME, FLAG_FACES_UP) ? 0 : 180);
   const rotationOf = (place, token) => place.angle === null ? token._source.rotation : (place.angle + turn) % 360;
   const { elevation, level } = movement.destination;
 
-  const instructions = {};
-  followers.forEach((token, i) => {
+  const destinations = Object.fromEntries(followers.map((token, i) => {
     const place = places[i+1];
-    const movementId = foundry.utils.randomID();
-    ownMovements.add(movementId);
-    instructions[token.id] = {
-      id: movementId,
-      destination: {
-        x: Math.round(place.x),
-        y: Math.round(place.y),
-        elevation,
-        level,
-        rotation: rotationOf(place, token)
-      },
-      constrainOptions: { ignoreWalls: true, ignoreCost: true }
-    };
-  });
+    return [token.id, {
+      x: Math.round(place.x),
+      y: Math.round(place.y),
+      elevation,
+      level,
+      rotation: rotationOf(place, token)
+    }];
+  }));
 
-  const options = { [FOLLOW_OPTION]: true };
-  await Promise.all([
-    leader.update({ rotation: rotationOf(places[0], leader) }, options),
-    leader.parent.moveTokens(instructions, { ...options, autoRotate: false, showRuler: false, pan: false })
-  ]);
+  await applyToCaterpillar(leader, rotationOf(places[0], leader), destinations);
 }
+
+
+/**
+ * The user undid a movement of the head or rear, put the other segments back as well.
+ * @param {TokenDocument} leader
+ * @param {Object} movement The undoing movement
+ */
+async function restore(leader, movement){
+  const caterpillar = getCaterpillar(leader);
+  if (!caterpillar) return;
+
+  const stack = undoStacks.get(caterpillar.head.uuid) ?? [];
+  const {x, y} = movement.destination;
+  const index = stack.findLastIndex(e => e.leaderId === leader.id && e.start.x === x && e.start.y === y);
+  if (index < 0) return;
+
+  // One undone movement may span several recorded steps, drop all of them
+  const [entry] = stack.splice(index);
+  const destinations = Object.fromEntries(
+    Object.entries(entry.followers).filter(([id]) => leader.parent.tokens.has(id)));
+
+  await applyToCaterpillar(leader, entry.rotation ?? leader._source.rotation, destinations);
+}
+
+
+Hooks.on('preMoveToken', (token, movement)=>{
+  priorRotations.set(movement.id, token._source.rotation);
+});
 
 
 // Token movement. Only the user who moved the token updates the other segments.
 Hooks.on('moveToken', (token, movement, operation, user)=>{
+  const priorRotation = priorRotations.get(movement.id);
+  priorRotations.delete(movement.id);
   if (!user.isSelf || operation[FOLLOW_OPTION] || ownMovements.delete(movement.id)) return;
 
   if (token.getFlag(MOD_NAME, 'isSpider')){
@@ -140,7 +232,10 @@ Hooks.on('moveToken', (token, movement, operation, user)=>{
 
   const caterpillar = getCaterpillar(token);
   if (caterpillar){
-    enqueue(caterpillar.head.uuid, ()=>follow(token, movement));
+    const task = (movement.method === 'undo')
+      ? ()=>restore(token, movement)
+      : ()=>follow(token, movement, priorRotation);
+    enqueue(caterpillar.head.uuid, task);
   }
 });
 
@@ -165,7 +260,9 @@ Hooks.on('deleteToken', (token, options, userId)=>{
   ].filter(id => token.parent.tokens.has(id));
 
   if (children.length){
-    token.parent.deleteEmbeddedDocuments('Token', children);
+    withoutHistory(token.parent,
+      entry => entry.type === 'delete' && entry.data.every(d => children.includes(d._id)),
+      ()=>token.parent.deleteEmbeddedDocuments('Token', children));
   }
 });
 
@@ -187,7 +284,8 @@ async function createTail(token){
       [FLAG_ENABLED]: false,
       [FLAG_HEAD_ID]: token.id
     });
-    data.y = Math.round(data.y + spacing*i);
+    // Behind the head: above it when the art faces down, below it when the art faces up
+    data.y = Math.round(data.y + (token.getFlag(MOD_NAME, FLAG_FACES_UP) ? spacing : -spacing)*i);
     data.sort = data.sort - i; // Keep each segment below the one in front of it
 
     const img = token.getFlag(MOD_NAME, (i<len) ? FLAG_BODY_TOKEN : FLAG_REAR_TOKEN);
@@ -199,8 +297,17 @@ async function createTail(token){
     tail.push(data);
   }
 
-  const created = await token.parent.createEmbeddedDocuments("Token", tail);
-  await token.setFlag(MOD_NAME, FLAG_TAIL_ITEMS, created.map(t => t.id));
+  // Neither the new segments nor the flag on the head are separate undo steps
+  const ids = [];
+  const isOwn = entry => entry.type === 'create'
+    ? entry.data.every(d => ids.includes(d._id))
+    : entry.type === 'update' && entry.data.every(d => d._id === token.id && d.x === undefined && d.y === undefined);
+
+  await withoutHistory(token.parent, isOwn, async ()=>{
+    const created = await token.parent.createEmbeddedDocuments("Token", tail);
+    ids.push(...created.map(t => t.id));
+    await token.setFlag(MOD_NAME, FLAG_TAIL_ITEMS, ids);
+  });
 }
 
 
@@ -292,7 +399,13 @@ function renderConfig(app, element){
   }
 
   if (!appearance.querySelector(`.form-group.${MOD_NAME}`)){
+    const facesUp = document.createElement("input");
+    facesUp.name = `flags.${MOD_NAME}.${FLAG_FACES_UP}`;
+    facesUp.type = 'checkbox';
+    facesUp.checked = !!token.flags?.[MOD_NAME]?.[FLAG_FACES_UP];
+
     appearance.append(
+      createFormGroup("Caterpillar art faces up", facesUp),
       imageSelector(token, FLAG_BODY_TOKEN, "Token for Caterpillar body"),
       imageSelector(token, FLAG_REAR_TOKEN, "Token for Caterpillar rear")
     );
